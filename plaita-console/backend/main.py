@@ -86,6 +86,8 @@ def build_health_body(app) -> dict:
 
     ``engine_sync`` 只在集群档存在：A2R20-06 的回填预算触界/失败时启动
     仍 ready，但这里必须暴露 ``degraded`` 与计数（降级必须可观测）。
+    ``queued_aged``（plaita#345）由最近一次 ``/metrics`` 抓取写入
+    ``app.state.queued_aged``，对齐 ``engine_sync`` 的 status/计数形状。
     """
     body = {
         "status": "healthy",
@@ -101,6 +103,10 @@ def build_health_body(app) -> dict:
     engine_outbox = getattr(app.state, "engine_outbox", None)
     if engine_outbox:
         body["engine_outbox"] = engine_outbox
+    # plaita#345：超龄 queued 行（目标池零 worker）计数快照。
+    queued_aged = getattr(app.state, "queued_aged", None)
+    if queued_aged:
+        body["queued_aged"] = queued_aged
     return body
 
 

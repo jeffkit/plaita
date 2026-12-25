@@ -15,7 +15,7 @@ import json
 import os
 import threading
 import time
-from typing import Any, Dict, List, Set
+from typing import Any, Dict, List, Optional, Set
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import PlainTextResponse
@@ -263,7 +263,44 @@ def collect_cluster_metrics(redis: Redis) -> List[Metric]:
     return metrics
 
 
-def collect_queued_age_metrics(redis: Redis) -> List[Metric]:
+def _queued_age_health_snapshot(
+    aged_by_runtime: Dict[str, int],
+    oldest_by_runtime: Dict[str, float],
+    pool_empty_runtimes: List[str],
+    *,
+    truncated: bool,
+    now: float,
+    failures: Optional[Dict[str, int]] = None,
+) -> Dict[str, Any]:
+    """``/health`` 的 ``queued_aged`` 快照（对齐 engine_sync 的 status/计数形状）。
+
+    无周期巡检线程的形态下，由 ``/metrics`` 抓取时计算并写入
+    ``app.state.queued_aged``；``/health`` 原样透出最近一次抓取结果。
+    ``status=degraded``：存在「超龄 queued 行 × 池零活 worker」或本次抓取
+    有 Redis 读失败（读不到 ≠ 没有）。
+    """
+    pool_empty = sorted(set(pool_empty_runtimes))
+    snapshot: Dict[str, Any] = {
+        "status": "degraded" if (pool_empty or failures) else "ok",
+        "aged_rows": {rt: aged_by_runtime[rt] for rt in sorted(aged_by_runtime)},
+        "oldest_age_seconds": {
+            rt: round(oldest_by_runtime.get(rt, 0.0), 1)
+            for rt in sorted(aged_by_runtime)
+        },
+        "pool_empty_runtimes": pool_empty,
+        "truncated": bool(truncated),
+        "computed_at": round(now, 3),
+    }
+    if failures:
+        snapshot["failed_commands"] = dict(failures)
+    return snapshot
+
+
+def collect_queued_age_metrics(
+    redis: Redis,
+    *,
+    summary_out: Optional[Dict[str, Any]] = None,
+) -> List[Metric]:
     """超龄 queued 行点名（plaita#345，ADR-002 修订跟进单）。
 
     场景：worker 停机窗口入队是合法运维模式（chaos-wr 契约，受理面放行），
@@ -272,12 +309,16 @@ def collect_queued_age_metrics(redis: Redis) -> List[Metric]:
     抓取时补上这块观测：扫执行索引 ZSET（score=start epoch 秒）里超过阈值
     的候选、读状态确认为 queued、按目标 runtime 分组输出 gauge
     ``plaita_queued_aged_rows{runtime}``；对应 runtime 池零活 worker 时按
-    抓取频率限流 WARNING（复用 _warn_degradation 形状）。
+    抓取频率限流 WARNING（点名 runtime / 行数 / 最老行龄，复用
+    _warn_degradation 形状）。
 
     runtime 口径：状态行 flow_id+flow_version → console 版本行 runtime 列
     （E2 单真相面；解析不到按 python 缺省，与受理面同口径）。上限
     ``PLAITA_QUEUED_AGE_SCAN_MAX``（缺省 200）——超限置 metrics_truncated。
     任何 Redis 读失败走 degradation（整页 0 值不可信语义）。
+
+    ``summary_out`` 非 None 时写入 ``/health`` 快照（见
+    :func:`_queued_age_health_snapshot`）。
     """
     try:
         threshold = float(os.environ.get("PLAITA_QUEUED_AGE_WARN_SECONDS", "900") or 900)
@@ -294,17 +335,37 @@ def collect_queued_age_metrics(redis: Redis) -> List[Metric]:
     metrics: List[Metric] = []
     degradation = _Degradation()
     try:
-        candidates = redis.zrangebyscore(
-            index_key, "-inf", cutoff, start=0, num=scan_max
+        raw_candidates = redis.zrangebyscore(
+            index_key,
+            "-inf",
+            cutoff,
+            start=0,
+            num=scan_max,
+            withscores=True,
         ) or []
         total_in_window = redis.zcount(index_key, "-inf", cutoff) or 0
     except Exception:  # noqa: BLE001 — 读失败按降级计，整页不 500
         degradation.record("queued_age_index")
+        if summary_out is not None:
+            summary_out.update(
+                _queued_age_health_snapshot(
+                    {}, {}, [], truncated=False, now=now,
+                    failures=degradation.failures,
+                )
+            )
         return degradation.metrics() + metrics
 
+    candidates: List[Any] = []
+    for item in raw_candidates:
+        if isinstance(item, (tuple, list)) and len(item) >= 2:
+            candidates.append((item[0], item[1]))
+        else:
+            candidates.append((item, None))
+
     aged_by_runtime: Dict[str, int] = {}
+    oldest_by_runtime: Dict[str, float] = {}
     checked = 0
-    for member in candidates:
+    for member, score in candidates:
         if checked >= scan_max:
             break
         execution_id = member.decode() if isinstance(member, bytes) else str(member)
@@ -338,6 +399,12 @@ def collect_queued_age_metrics(redis: Redis) -> List[Metric]:
         except Exception:  # noqa: BLE001 — runtime 解析失败按缺省池
             pass
         aged_by_runtime[runtime] = aged_by_runtime.get(runtime, 0) + 1
+        try:
+            row_age = max(0.0, now - float(score)) if score is not None else 0.0
+        except (TypeError, ValueError):
+            row_age = 0.0
+        if row_age > oldest_by_runtime.get(runtime, 0.0):
+            oldest_by_runtime[runtime] = row_age
 
     for runtime in sorted(aged_by_runtime):
         count = aged_by_runtime[runtime]
@@ -350,6 +417,7 @@ def collect_queued_age_metrics(redis: Redis) -> List[Metric]:
                 "排队时长超过阈值的 queued 行数（超龄 = 可能无人消费）",
             )
         )
+    pool_empty_runtimes: List[str] = []
     if aged_by_runtime:
         try:
             try:
@@ -359,10 +427,16 @@ def collect_queued_age_metrics(redis: Redis) -> List[Metric]:
 
             for runtime in sorted(aged_by_runtime):
                 if runtime_pool_alive(redis, runtime) is False:
-                    _warn_queued_aged(runtime, aged_by_runtime[runtime])
+                    pool_empty_runtimes.append(runtime)
+                    _warn_queued_aged(
+                        runtime,
+                        aged_by_runtime[runtime],
+                        oldest_by_runtime.get(runtime, 0.0),
+                    )
         except Exception:  # noqa: BLE001 — 点名失败不炸指标页
             pass
-    if total_in_window > checked:
+    truncated = total_in_window > checked
+    if truncated:
         metrics.append(
             Metric(
                 "metrics_truncated",
@@ -370,6 +444,17 @@ def collect_queued_age_metrics(redis: Redis) -> List[Metric]:
                 {"kind": "queued_age"},
                 "gauge",
                 "指标扫描触界（结果不完整，见 WARNING）",
+            )
+        )
+    if summary_out is not None:
+        summary_out.update(
+            _queued_age_health_snapshot(
+                aged_by_runtime,
+                oldest_by_runtime,
+                pool_empty_runtimes,
+                truncated=truncated,
+                now=now,
+                failures=degradation.failures,
             )
         )
     return degradation.metrics() + metrics
@@ -381,7 +466,9 @@ _queued_aged_warn_lock = threading.Lock()
 _last_queued_aged_warn_at: Dict[str, float] = {}
 
 
-def _warn_queued_aged(runtime: str, count: int) -> None:
+def _warn_queued_aged(
+    runtime: str, count: int, oldest_age_seconds: float = 0.0
+) -> None:
     global _last_queued_aged_warn_at
     now = time.monotonic()
     with _queued_aged_warn_lock:
@@ -391,17 +478,24 @@ def _warn_queued_aged(runtime: str, count: int) -> None:
         _last_queued_aged_warn_at[runtime] = now
     logger.warning(
         "queued_aged_rows（放行待消费）：runtime=%s 池有 %d 条排队超过阈值"
-        "（PLAITA_QUEUED_AGE_WARN_SECONDS）的执行且**该池零活 worker**——任务"
-        "将无人消费。请拉起对应 worker（集群页模板）或切换 runtime；若为有计划"
-        "的停机缓冲请忽略本告警",
-        runtime, count,
+        "（最老行龄=%ds，阈值 PLAITA_QUEUED_AGE_WARN_SECONDS）的执行且"
+        "**该池零活 worker**——任务将无人消费。请拉起对应 worker（集群页模板）"
+        "或切换 runtime；若为有计划的停机缓冲请忽略本告警",
+        runtime, count, int(round(oldest_age_seconds)),
     )
 
 
 @router.get("/metrics", response_class=PlainTextResponse)
 async def metrics(request: Request, redis: Redis = Depends(get_redis)) -> PlainTextResponse:
     """Prometheus 文本：队列积压 / 死信堆积 / worker 存活（#26）。"""
-    metrics_out = collect_cluster_metrics(redis) + collect_queued_age_metrics(redis)
+    queued_aged_summary: Dict[str, Any] = {}
+    metrics_out = collect_cluster_metrics(redis) + collect_queued_age_metrics(
+        redis, summary_out=queued_aged_summary
+    )
+    # plaita#345：/health 透出最近一次抓取算出的 queued 行龄快照。
+    app_state = getattr(request.app, "state", None)
+    if app_state is not None:
+        app_state.queued_aged = queued_aged_summary
     body = render_prometheus(metrics_out)
     return PlainTextResponse(
         content=body, media_type="text/plain; version=0.0.4; charset=utf-8"
