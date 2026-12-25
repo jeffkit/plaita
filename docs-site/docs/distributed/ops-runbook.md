@@ -1124,6 +1124,16 @@ console 抓取是逐命令 best-effort 的，单个 `XLEN`/`XPENDING`/注册表�
 合取**：`truncated=false` **且** `scan_truncated=false`；`truncated` /
 `next_cursor` 只表示已扫窗口内的翻页，两者分开判读。
 
+**超龄 queued 行（#345）**：console `/api/metrics` 在抓取时扫描执行索引，
+按目标 runtime 输出 `plaita_queued_aged_rows{runtime}`（超过
+`PLAITA_QUEUED_AGE_WARN_SECONDS` 仍 `status=queued` 的行数；扫描上限
+`PLAITA_QUEUED_AGE_SCAN_MAX` 默认 200，超限置
+`plaita_metrics_truncated{kind="queued_age"}`）；对应 runtime 池零活 worker 时
+限流 WARNING（点名 runtime / 行数 / 最老行龄）。最近一次抓取的计数快照透出在
+`GET /health` 的 `queued_aged` 字段（`status/aged_rows/oldest_age_seconds/
+pool_empty_runtimes/truncated/computed_at`）。形态为抓取时计算：没有 Prometheus
+抓取就没有告警与 `/health` 快照。
+
 启动：
 
 ```bash
